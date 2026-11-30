@@ -9,7 +9,8 @@ You are guiding the app's developer through a first deployment on a Windows serv
 - **Go one step at a time.** Give the commands for one step, wait for the result, and check it against the "Check" line of that step before moving on.
 - **Don't change the design** below (ports, Caddy, PM2, `/api` prefix, single origin). If something fails, troubleshoot it within this design (section "Troubleshooting").
 - **Never ask the developer to paste secrets into the chat:** database password, `COOKIE_SECRET`, Telegram API hash, admin password. They type those straight into files on the server. Ask them to hide secrets when sharing output.
-- **Never open ports 3000, 3001, or 5432** to the internet, and never suggest disabling the Windows firewall.
+- **Never open ports 3010, 3011, or 5432** to the internet, and never suggest disabling the Windows firewall.
+- **This server also runs a mail server that owns port 443** (and possibly IIS). Never stop, disable, or reconfigure it, and never give 443 to Caddy.
 - If a command needs a value only the developer knows (for example the PostgreSQL version folder), ask for it.
 
 ### What the app is
@@ -18,26 +19,26 @@ Contact Export is an internal web tool for 10–25 staff. A user logs in, links 
 
 | Part | Technology | Runs as | Listens on |
 | --- | --- | --- | --- |
-| Backend API | Node.js 22, Express 5, TypeScript, Prisma 7 | PM2 app `backend` (`backend/dist/server.js`) | `0.0.0.0:3000` (firewall keeps it private) |
-| Frontend | Next.js 16 (client components only) | PM2 app `frontend` (`next start`) | `127.0.0.1:3001` |
+| Backend API | Node.js 22, Express 5, TypeScript, Prisma 7 | PM2 app `backend` (`backend/dist/server.js`) | `0.0.0.0:3010` (`PORT=3010`; firewall keeps it private) |
+| Frontend | Next.js 16 (client components only) | PM2 app `frontend` (`next start`) | `127.0.0.1:3011` |
 | Database | PostgreSQL 17, database `contact_export` | Windows service (installer) | `localhost:5432` |
-| HTTPS proxy | Caddy 2 (automatic Let's Encrypt certificate) | Windows service `caddy` | `:80`, `:443` (public) |
+| HTTPS proxy | Caddy 2 (automatic Let's Encrypt certificate) | Already running on the server | `:9443` (public HTTPS), `:80` if free |
 
 ```
-Internet ──HTTPS:443──> Caddy ──/api/*──> backend  (Express, 127.0.0.1:3000, "/api" removed)
-                              └─ else ──> frontend (Next.js, 127.0.0.1:3001)
+Internet ──HTTPS:9443──> Caddy ──/api/*──> backend  (Express, 127.0.0.1:3010, "/api" removed)
+                               └─ else ──> frontend (Next.js, 127.0.0.1:3011)
                                           backend ──> PostgreSQL (localhost:5432)
 ```
 
 Important facts:
 
-- **One origin.** The browser only talks to `https://contact-export.duckdns.org`. The frontend always calls `/api/...`. Caddy strips `/api` and forwards to the backend, so `/api/auth/login` reaches Express as `/auth/login`. No CORS is configured or needed.
-- **Login cookie:** `HttpOnly`, `SameSite=Strict`, and `Secure` when `NODE_ENV=production`. So **login only works over HTTPS** in production (not at `http://SERVER-IP:3001`).
+- **One origin.** The browser only talks to **`https://contact-export.duckdns.org:9443`** (port 443 belongs to the mail server; port 3000 was taken too, so the apps use 3010 and 3011). The frontend always calls `/api/...`. Caddy strips `/api` and forwards to the backend, so `/api/auth/login` reaches Express as `/auth/login`. No CORS is configured or needed.
+- **Login cookie:** `HttpOnly`, `SameSite=Strict`, and `Secure` when `NODE_ENV=production`. So **login only works over HTTPS** in production (not at `http://SERVER-IP:3011`).
 - **Sessions and phone connections are kept in memory.** Restarting the backend logs everyone out. That's expected.
 - **Exports can take minutes** before the first byte (big groups), so Caddy has `response_header_timeout 11m` on `/api`.
 - `GET /api/health` returns `{"status":"ok"}` (backend alive, no database check). At startup the backend checks the database and exits if it can't connect. PM2 then restarts it with a growing delay.
 - `TRUST_PROXY=loopback` makes the backend trust Caddy's `X-Forwarded-For` (same machine), so login rate limits see the real visitor IP.
-- The domain is the free **DuckDNS** subdomain `contact-export.duckdns.org` (already created). Caddy gets the certificate through the HTTP challenge, so **port 80 must be reachable from the internet** too.
+- The domain is the free **DuckDNS** subdomain `contact-export.duckdns.org` (already created). Caddy was already running on the server and serving HTTPS on 9443 before this app was added. The `https_port 9443` global option keeps Caddy off 443.
 - The code is on GitHub (private): `https://github.com/MohamdAlJawhari/fetch-groups-contact.git`. The deployment files are in its `deploy/` folder, and their full text is in the appendix at the end of this guide.
 
 Run commands in **PowerShell as Administrator** on the server (Start → type PowerShell → right click → Run as administrator).
@@ -82,18 +83,22 @@ Get-ChildItem "C:\Program Files\PostgreSQL" -ErrorAction SilentlyContinue
 
 **Check (from your own PC):** `nslookup contact-export.duckdns.org` returns the server's public IP.
 
-### Step 3. Open ports 80 and 443
+### Step 3. Ports
+
+This server: **443 = mail server (don't touch), 9443 = Caddy (HTTPS), 3010 = backend, 3011 = frontend.**
 
 ```powershell
-New-NetFirewallRule -DisplayName "Caddy HTTP/HTTPS" -Direction Inbound -Protocol TCP -LocalPort 80,443 -Action Allow
-netstat -ano | findstr ":80 :443"
+netstat -ano | findstr ":80 :443 :9443 :3010 :3011"
+Get-NetFirewallRule -Direction Inbound -Enabled True | Get-NetFirewallPortFilter | Where-Object LocalPort -in 80,9443 | Format-Table Protocol, LocalPort
 ```
 
-- The `netstat` line should print nothing yet. If something is listening on 80/443, it's usually **IIS**: `Stop-Service W3SVC; Set-Service W3SVC -StartupType Disabled`.
-- If the server is at a hosting provider, also allow TCP 80 and 443 in the provider's panel firewall. If it's behind a router, forward TCP 80 and 443 to the server.
-- **Never** open 3000, 3001, or 5432.
+- 3010 and 3011 must be **free** (nothing listening) before step 5. If one is taken, pick another port and change it in `backend\.env` (`PORT`), `deploy\ecosystem.config.cjs`, and the Caddyfile together.
+- TCP 9443 must be allowed inbound. Caddy already serves HTTPS there, so it probably is. If not:
+  `New-NetFirewallRule -DisplayName "Caddy HTTPS 9443" -Direction Inbound -Protocol TCP -LocalPort 9443 -Action Allow`
+  (also in the provider's panel firewall or router, if there is one).
+- **Never** open 3010, 3011, or 5432, and never stop the mail server or IIS.
 
-**Check:** the firewall rule exists (`Get-NetFirewallRule -DisplayName "Caddy HTTP/HTTPS"`).
+**Check:** 3010 and 3011 are free, and 9443 is allowed.
 
 ### Step 4. Get the code, configure, and build
 
@@ -128,7 +133,7 @@ The final content:
 
 ```dotenv
 DATABASE_URL=postgresql://postgres:YOUR_DB_PASSWORD@localhost:5432/contact_export?schema=public
-PORT=3000
+PORT=3010
 NODE_ENV=production
 COOKIE_SECRET=<the value from 4b>
 CONNECTION_IDLE_TIMEOUT_MS=600000
@@ -181,8 +186,8 @@ It asks for a password twice (hidden): 10+ characters. You'll be asked to change
 cd C:\apps\contact-export
 pm2 start deploy\ecosystem.config.cjs
 pm2 list
-curl.exe http://127.0.0.1:3000/health
-curl.exe -I http://127.0.0.1:3001
+curl.exe http://127.0.0.1:3010/health
+curl.exe -I http://127.0.0.1:3011
 pm2 save
 ```
 
@@ -207,35 +212,43 @@ It asks for your Windows password, so the task runs even when nobody is logged i
 
 **Check:** `schtasks /Query /TN "PM2 resurrect"` shows the task (the real reboot test is in step 8).
 
-### Step 6. Caddy (HTTPS)
+### Step 6. Caddy (HTTPS on 9443)
+
+Caddy already runs on this server. **Don't install a second Caddy and don't create a new service.** Add this app to the running one.
+
+**6a. Find how Caddy runs and which Caddyfile it uses:**
 
 ```powershell
-New-Item -ItemType Directory -Force C:\caddy
-# Move the downloaded file to C:\caddy and rename it to caddy.exe
-Copy-Item C:\apps\contact-export\deploy\Caddyfile C:\caddy\Caddyfile
-C:\caddy\caddy.exe validate --config C:\caddy\Caddyfile
+Get-CimInstance Win32_Service | Where-Object { $_.Name -like '*caddy*' -or $_.PathName -like '*caddy*' } | Format-List Name, State, StartMode, PathName
+Get-CimInstance Win32_Process -Filter "Name='caddy.exe'" | Format-List ProcessId, CommandLine
 ```
 
-Run it in the foreground once, to watch the certificate being issued:
+The `--config` path in `PathName` or `CommandLine` is the live Caddyfile (if there's no `--config`, it's the `Caddyfile` in Caddy's working folder, usually next to `caddy.exe`). Below, `<CADDYFILE>` means that path and `<CADDY>` means the `caddy.exe` path.
+
+**6b. Back it up, then merge this app in:**
 
 ```powershell
-C:\caddy\caddy.exe run --config C:\caddy\Caddyfile
+Copy-Item <CADDYFILE> "<CADDYFILE>.bak-$(Get-Date -Format yyyyMMdd)"
+notepad <CADDYFILE>
+notepad C:\apps\contact-export\deploy\Caddyfile
 ```
 
-Wait for a log line like `certificate obtained successfully`. Then open `https://contact-export.duckdns.org` **from your own PC or phone**, and log in with the admin from 4f.
+- **Global options:** if the live file starts with a `{ ... }` block, add `https_port 9443` inside it (unless it's already there). If it has none, copy the whole `{ https_port 9443 }` block to the very top.
+- **Site block:** copy the `contact-export.duckdns.org:9443 { ... }` block to the end of the live file. If the live file already has a block for `contact-export.duckdns.org`, replace that one instead of adding a second.
+- Keep everything else in the live file as it is.
 
-When it works, press Ctrl+C and install Caddy as a Windows service:
+**6c. Check and reload** (no downtime for anything else Caddy serves):
 
 ```powershell
-sc.exe create caddy start= auto binPath= "C:\caddy\caddy.exe run --config C:\caddy\Caddyfile"
-sc.exe failure caddy reset= 86400 actions= restart/5000/restart/5000/restart/5000
-Start-Service caddy
-Get-Service caddy
+& <CADDY> validate --config <CADDYFILE>
+& <CADDY> reload --config <CADDYFILE>
 ```
 
-(The spaces after `start=`, `binPath=`, `reset=`, and `actions=` are required by `sc.exe`.)
+If `reload` says it can't reach the admin endpoint (`localhost:2019`), restart Caddy the way it runs: `Restart-Service <service name from 6a>`.
 
-**Check:** `Get-Service caddy` shows `Running`, and the site still opens over HTTPS. The service keeps its certificates under the system account's profile, so it may fetch a new certificate once; that's normal.
+**Check:** from your own PC or phone, `https://contact-export.duckdns.org:9443` shows the login page with the padlock, and you can log in with the admin from 4f. If the certificate is new for this name, the first load may take up to a minute.
+
+**Certificate note:** Let's Encrypt can't use 443 here, so Caddy needs **port 80** reachable from the internet (HTTP challenge). If port 80 is also taken by the mail server or IIS, the certificate fails. The fix then is the DNS challenge with DuckDNS: a Caddy build with the `caddy-dns/duckdns` module (caddyserver.com/download, add that package), and inside the site block `tls { dns duckdns <DUCKDNS_TOKEN> }`. Do this only if the certificate actually fails, and keep the token out of the chat.
 
 ### Step 7. Daily database backup
 
@@ -275,12 +288,13 @@ Get-Service caddy
 
 From a phone on **mobile data** (outside the server's network):
 
-- [ ] `http://contact-export.duckdns.org` redirects to `https://`, and the browser shows the padlock.
+- [ ] `https://contact-export.duckdns.org:9443` opens with the padlock. (If Caddy owns port 80, `http://contact-export.duckdns.org` also redirects there.)
 - [ ] Log in as admin, change the temporary password, log in again.
 - [ ] On a computer: F12 → Application → Cookies: the `session` cookie has **Secure** and **HttpOnly** checked.
 - [ ] Create a normal user in the admin page, and log in as that user in another browser.
 - [ ] Export one group from Telegram and one from WhatsApp, then press Disconnect.
-- [ ] `http://contact-export.duckdns.org:3000/health` does **not** load (port closed).
+- [ ] `http://contact-export.duckdns.org:3010/health` and `:3011` do **not** load (ports closed).
+- [ ] The mail server still works (send and receive one email).
 - [ ] Restart the server (Start → Restart). After about 2 minutes, without logging in over Remote Desktop, the site works again.
 
 When all are ticked, the deployment is done.
@@ -300,7 +314,7 @@ cd ..
 pm2 restart all
 ```
 
-If `deploy\Caddyfile` changed, copy it again to `C:\caddy\Caddyfile` and run `Restart-Service caddy`.
+If `deploy\Caddyfile` changed, merge the change into the live Caddyfile (step 6b) and reload Caddy (step 6c).
 
 | Task | Command |
 | --- | --- |
@@ -308,8 +322,8 @@ If `deploy\Caddyfile` changed, copy it again to `C:\caddy\Caddyfile` and run `Re
 | Live logs | `pm2 logs` or `pm2 logs backend --lines 100` |
 | Log files | `%USERPROFILE%\.pm2\logs\` |
 | Restart one app | `pm2 restart backend` |
-| Caddy status / restart | `Get-Service caddy` / `Restart-Service caddy` |
-| Caddy logs | `Stop-Service caddy`, run `C:\caddy\caddy.exe run --config C:\caddy\Caddyfile` in the foreground to read them, then Ctrl+C and `Start-Service caddy` |
+| Caddy reload after a Caddyfile change | `& <CADDY> validate --config <CADDYFILE>; & <CADDY> reload --config <CADDYFILE>` (paths from step 6a) |
+| Caddy restart | `Restart-Service <caddy service name>` (step 6a) |
 | Backups | `C:\backups\contact-export\` |
 | Another admin | `cd backend; npm run admin:create -- --email ...` (only when no admin exists), otherwise use the admin page |
 
@@ -321,14 +335,16 @@ If `deploy\Caddyfile` changed, copy it again to `C:\caddy\Caddyfile` and run `Re
 | --- | --- |
 | `pm2 logs backend` shows "Backend startup failed. Check DATABASE_URL..." | PostgreSQL not running, wrong password, or special characters not URL-encoded in `DATABASE_URL`. Test with pgAdmin using the same user and password. |
 | Backend log names an environment variable (e.g. `COOKIE_SECRET`, `TELEGRAM_API_HASH`) | That line in `backend\.env` is missing or invalid: the secret must be 32+ characters, the hash 32 hex characters, the API ID a number. |
-| "HTTP server failed to start. Check PORT..." | Something else uses port 3000: `netstat -ano | findstr :3000`, then `Get-Process -Id <PID>`. |
+| "HTTP server failed to start. Check PORT..." | Something else uses port 3010: `netstat -ano | findstr :3010`, then `Get-Process -Id <PID>`. |
+| `npm run build` in `frontend` fails: `Error occurred prerendering page "/_global-error"` ... `reading 'useContext'` | Fixed in the code on 2026-11-30 (`app/global-error.tsx`): `git pull` and build again. If it still fails, send the developer's main assistant the output of `node -p "process.env.NODE_ENV + ' | ' + process.env.NODE_PATH + ' | ' + process.env.NODE_OPTIONS"`, `npm ls react react-dom`, and `(Get-Location).Path` from `frontend` to the developer's main assistant. |
 | `frontend` errored: "Could not find a production build" | `npm run build` wasn't run in `frontend`, or failed. Run it again, then `pm2 restart frontend`. |
-| Caddy: certificate errors, "timeout during connect", "connection refused" | DNS doesn't point to this server yet (step 2 check), or port 80/443 is blocked by Windows Firewall, the provider's firewall, or the router (step 3). IIS on port 80 also blocks it. |
-| Caddy: "address already in use" | IIS or another web server on 80/443 (step 3). |
-| Site loads, but login does nothing or you're sent back to login | Opening the site over `http://` or by IP: the cookie is `Secure`, use `https://contact-export.duckdns.org`. |
+| Caddy: certificate errors, "timeout during connect", "connection refused" | DNS doesn't point to this server (step 2), or port 80 isn't reachable for the HTTP challenge (443 is the mail server's). See the certificate note in step 6. |
+| Caddy: "address already in use" on 443 | `https_port 9443` is missing from the global options (step 6b). Never stop the mail server. |
+| Caddy: "address already in use" on 80 | Something else owns port 80. Add `auto_https disable_redirects` to the global options, and see the certificate note in step 6. |
+| Site loads, but login does nothing or you're sent back to login | Opening the site over `http://` or by IP: the cookie is `Secure`, use `https://contact-export.duckdns.org:9443`. |
 | Every login says "too many attempts" for everyone | `TRUST_PROXY` isn't `loopback`, so all users look like one IP. Fix `.env`, `pm2 restart backend`. |
 | `502 Bad Gateway` from Caddy | The backend or frontend is down: `pm2 list`, `pm2 logs`. |
-| Export of a big group fails after a few minutes | Check `response_header_timeout 11m` is in `C:\caddy\Caddyfile` and Caddy was restarted. |
+| Export of a big group fails after a few minutes | Check `response_header_timeout 11m` is in the live Caddyfile (step 6a) and Caddy was reloaded. |
 | After a reboot the site is down | Run `pm2 list` as your user. Empty means the scheduled task didn't run: check Task Scheduler → "PM2 resurrect" → History, and that `pm2 save` was run. |
 | `npm ci` fails on `bcrypt` | Use Node.js 22 x64 (not 32-bit, not a much newer version). Delete `node_modules` and try again. |
 | `pm2` not found in a new window | Reopen PowerShell; npm's global folder `%APPDATA%\npm` must be on PATH. |
@@ -342,10 +358,21 @@ These are copies of the files in the repo's `deploy/` folder (2026-11-30), so th
 ### `deploy/Caddyfile`
 
 ```caddyfile
-contact-export.duckdns.org {
-	# Backend: /api/login reaches Express as /login (the prefix is stripped).
+# Contact Export: Caddy config (T38), for this server: https://contact-export.duckdns.org:9443
+# Port 443 belongs to the mail server, so the site is on 9443. Backend on 3010, frontend on 3011.
+# If Caddy already runs with its own Caddyfile, merge this into it (deploy/README.md, step 6):
+# put the global option in its { } block at the top, and add the site block below.
+# Never open 3010, 3011, or 5432 in the firewall.
+
+{
+	# Never let Caddy take 443 (the mail server's port) for automatic HTTPS.
+	https_port 9443
+}
+
+contact-export.duckdns.org:9443 {
+	# Backend: /api/auth/login reaches Express as /auth/login (the prefix is stripped).
 	handle_path /api/* {
-		reverse_proxy 127.0.0.1:3000 {
+		reverse_proxy 127.0.0.1:3010 {
 			transport http {
 				# An export sends nothing until every member is fetched (minutes for big groups).
 				response_header_timeout 11m
@@ -356,7 +383,7 @@ contact-export.duckdns.org {
 	# Everything else: the Next.js frontend.
 	handle {
 		encode zstd gzip
-		reverse_proxy 127.0.0.1:3001
+		reverse_proxy 127.0.0.1:3011
 	}
 
 	header {
@@ -393,7 +420,7 @@ module.exports = {
       cwd: path.join(root, 'frontend'),
       // Run Next.js directly with node: on Windows PM2 cannot run npm.cmd.
       script: 'node_modules/next/dist/bin/next',
-      args: 'start -p 3001 -H 127.0.0.1', // only Caddy (same machine) can reach it
+      args: 'start -p 3011 -H 127.0.0.1', // only Caddy (same machine) can reach it
       env: { NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' },
       exp_backoff_restart_delay: 1000,
       time: true,

@@ -1,12 +1,18 @@
-# Contact Export: Caddy config (T38).
-# Copy this file to C:\caddy\Caddyfile on the server. The domain is already set.
-# Caddy gets the Let's Encrypt certificate on its own and redirects HTTP to HTTPS.
-# Ports 80 and 443 must be open from the internet. Ports 3000, 3001, and 5432 must stay closed.
+# Contact Export: Caddy config (T38), for this server: https://contact-export.duckdns.org:9443
+# Port 443 belongs to the mail server, so the site is on 9443. Backend on 3010, frontend on 3011.
+# If Caddy already runs with its own Caddyfile, merge this into it (deploy/README.md, step 6):
+# put the global option in its { } block at the top, and add the site block below.
+# Never open 3010, 3011, or 5432 in the firewall.
 
-contact-export.duckdns.org {
-	# Backend: /api/login reaches Express as /login (the prefix is stripped).
+{
+	# Never let Caddy take 443 (the mail server's port) for automatic HTTPS.
+	https_port 9443
+}
+
+contact-export.duckdns.org:9443 {
+	# Backend: /api/auth/login reaches Express as /auth/login (the prefix is stripped).
 	handle_path /api/* {
-		reverse_proxy 127.0.0.1:3000 {
+		reverse_proxy 127.0.0.1:3010 {
 			transport http {
 				# An export sends nothing until every member is fetched (minutes for big groups).
 				response_header_timeout 11m
@@ -17,7 +23,7 @@ contact-export.duckdns.org {
 	# Everything else: the Next.js frontend.
 	handle {
 		encode zstd gzip
-		reverse_proxy 127.0.0.1:3001
+		reverse_proxy 127.0.0.1:3011
 	}
 
 	header {
