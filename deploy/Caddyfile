@@ -1,0 +1,32 @@
+# Contact Export: Caddy config (T38).
+# Copy this file to C:\caddy\Caddyfile on the server. The domain is already set.
+# Caddy gets the Let's Encrypt certificate on its own and redirects HTTP to HTTPS.
+# Ports 80 and 443 must be open from the internet. Ports 3000, 3001, and 5432 must stay closed.
+
+contact-export.duckdns.org {
+	# Backend: /api/login reaches Express as /login (the prefix is stripped).
+	handle_path /api/* {
+		reverse_proxy 127.0.0.1:3000 {
+			transport http {
+				# An export sends nothing until every member is fetched (minutes for big groups).
+				response_header_timeout 11m
+			}
+		}
+	}
+
+	# Everything else: the Next.js frontend.
+	handle {
+		encode zstd gzip
+		reverse_proxy 127.0.0.1:3001
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+		# No other site may show this app inside a frame (clickjacking, T34).
+		X-Frame-Options "DENY"
+		Content-Security-Policy "frame-ancestors 'none'"
+		-Server
+	}
+}
