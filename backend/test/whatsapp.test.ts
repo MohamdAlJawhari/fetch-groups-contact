@@ -4,7 +4,7 @@ import { parseEnvironment } from '../src/config/env.schema.js';
 import { PlatformError } from '../src/platforms/platform.errors.js';
 import { categorizeWhatsAppMembers, type WhatsAppMember } from '../src/platforms/whatsapp/whatsapp.categorizer.js';
 import {
-  WhatsAppContactBook, WhatsAppPlatform, resolveWhatsAppMembers, selectWhatsAppGroups, toGroupRecord,
+  WhatsAppContactBook, WhatsAppPlatform, createWhatsAppVersionCache, resolveWhatsAppMembers, selectWhatsAppGroups, toGroupRecord,
   type WhatsAppGroupRecord, type WhatsAppSessionFactory, type WhatsAppSocket, type WhatsAppSocketEvents,
 } from '../src/platforms/whatsapp/whatsapp.platform.js';
 
@@ -118,7 +118,7 @@ function setup(options: { connectTimeoutMs?: number; contactsWaitMs?: number } =
     makeSocket: (auth, events) => { const socket = new FakeSocket(auth, events); sockets.push(socket); return socket; },
   };
   const platform = new WhatsAppPlatform({ session, now: () => time, connectTimeoutMs: options.connectTimeoutMs ?? 1_000, contactsWaitMs: options.contactsWaitMs ?? 1_000 });
-  return { platform, sockets, auths, advance: (ms: number) => { time += ms; }, last: () => sockets[sockets.length - 1]! };
+  return { platform, session, sockets, auths, advance: (ms: number) => { time += ms; }, last: () => sockets[sockets.length - 1]! };
 }
 
 async function linked(s: ReturnType<typeof setup>) {
@@ -148,6 +148,57 @@ test('connect resolves on the first QR; a new QR replaces it; 515 restarts with 
   assert.deepEqual(await s.platform.getStatus(), { status: 'connected' });
   await tick();
   assert.deepEqual(s.last().calls, ['sync']);
+});
+
+test('connect runs prepare before the first socket, and opens no socket if disconnected meanwhile', async () => {
+  const s = setup();
+  const order: string[] = [];
+  let release!: () => void;
+  s.session.prepare = () => { order.push('prepare'); return new Promise<void>(resolve => { release = resolve; }); };
+  const makeSocket = s.session.makeSocket;
+  s.session.makeSocket = (auth, events) => { order.push('socket'); return makeSocket(auth, events); };
+  const connecting = s.platform.connect();
+  await tick();
+  assert.deepEqual(order, ['prepare']);
+  release();
+  await tick();
+  s.last().events.qr('QR-1');
+  await connecting;
+  assert.deepEqual(order, ['prepare', 'socket']);
+
+  const s2 = setup();
+  s2.session.prepare = () => new Promise<void>(resolve => { release = resolve; });
+  const connecting2 = s2.platform.connect();
+  await s2.platform.disconnect();
+  release();
+  await assert.rejects(connecting2, unavailable);
+  assert.equal(s2.sockets.length, 0);
+});
+
+test('WhatsApp version cache: keeps a good version 6 h, keeps it when a check fails, and logs only the error kind', async (t) => {
+  const errors = t.mock.method(console, 'error', () => {});
+  let time = 0;
+  const results: Array<{ version: [number, number, number]; isLatest: boolean; error?: unknown }> = [
+    { version: [2, 3000, 1], isLatest: false, error: new TypeError('fetch failed') },
+    { version: [2, 3000, 5], isLatest: true },
+    { version: [2, 3000, 1], isLatest: false, error: new TypeError('fetch failed') },
+  ];
+  let checks = 0;
+  const cache = createWhatsAppVersionCache(async () => results[checks++]!, () => time, 1_000);
+  await cache.refresh();
+  assert.equal(cache.current(), undefined); // Baileys' own version is used
+  await cache.refresh();
+  assert.deepEqual(cache.current(), [2, 3000, 5]);
+  time = 999;
+  await cache.refresh();
+  assert.equal(checks, 2); // still fresh, no request
+  time = 1_000;
+  await cache.refresh();
+  assert.deepEqual(cache.current(), [2, 3000, 5]); // a failed check keeps the last good version
+  assert.deepEqual(errors.mock.calls.map(call => call.arguments), [
+    ['WhatsApp version check failed', { kind: 'TypeError' }],
+    ['WhatsApp version check failed', { kind: 'TypeError' }],
+  ]);
 });
 
 test('no QR in time → unavailable and the socket is ended', async () => {

@@ -343,6 +343,7 @@ If `deploy\Caddyfile` changed, merge the change into the live Caddyfile (step 6b
 | Caddy: "address already in use" on 80 | Something else owns port 80. Add `auto_https disable_redirects` to the global options, and see the certificate note in step 6. |
 | Site loads, but login does nothing or you're sent back to login | Opening the site over `http://` or by IP: the cookie is `Secure`, use `https://contact-export.duckdns.org:9443`. |
 | Every login says "too many attempts" for everyone | `TRUST_PROXY` isn't `loopback`, so all users look like one IP. Fix `.env`, `pm2 restart backend`. |
+| WhatsApp says "could not reach the platform" and `pm2 logs backend` shows `WhatsApp connection closed { code: 405 }` | WhatsApp refused the client version. The backend reads the current version from `web.whatsapp.com` (cached 6 h). If you also see `WhatsApp version check failed`, the server can't reach `https://web.whatsapp.com` (`Test-NetConnection web.whatsapp.com -Port 443`). A `pm2 restart backend` forces a fresh check. |
 | `502 Bad Gateway` from Caddy | The backend or frontend is down: `pm2 list`, `pm2 logs`. |
 | Export of a big group fails after a few minutes | Check `response_header_timeout 11m` is in the live Caddyfile (step 6a) and Caddy was reloaded. |
 | After a reboot the site is down | Run `pm2 list` as your user. Empty means the scheduled task didn't run: check Task Scheduler → "PM2 resurrect" → History, and that `pm2 save` was run. |

@@ -1,6 +1,6 @@
 import makeWASocket, {
-  initAuthCreds, jidNormalizedUser, proto,
-  type AuthenticationState, type Contact as BaileysContact, type GroupMetadata, type SignalDataTypeMap, type SignalKeyStore,
+  fetchLatestWaWebVersion, initAuthCreds, jidNormalizedUser, proto,
+  type AuthenticationState, type WAVersion, type Contact as BaileysContact, type GroupMetadata, type SignalDataTypeMap, type SignalKeyStore,
 } from 'baileys';
 import { PlatformError } from '../platform.errors.js';
 import type { AddressBook, CategorizedContacts, Contact, Group, Platform, PlatformStatus } from '../platform.types.js';
@@ -36,6 +36,8 @@ export interface WhatsAppSocket {
 
 /** `createAuth` builds an in-memory auth state; `makeSocket` reuses it, so a 515 restart keeps the link. */
 export interface WhatsAppSessionFactory {
+  /** Runs before a connection's first socket (the real one learns the current WhatsApp Web version). Never throws. */
+  prepare?(): Promise<void>;
   createAuth(): unknown;
   makeSocket(auth: unknown, events: WhatsAppSocketEvents): WhatsAppSocket;
 }
@@ -186,6 +188,10 @@ export class WhatsAppPlatform implements Platform {
   async connect() {
     if (this.state !== 'idle') throw new Error('WhatsApp platform already started');
     this.state = 'waiting';
+    if (this.options.session.prepare) {
+      await this.options.session.prepare();
+      if (this.state !== 'waiting') throw new PlatformError('unavailable'); // disconnected meanwhile
+    }
     this.auth = this.options.session.createAuth();
     const firstQr = new Promise<void>((resolve, reject) => { this.firstQr = { resolve, reject }; });
     firstQr.catch(() => {});
@@ -411,12 +417,44 @@ async function waitUntil(check: () => boolean, timeoutMs: number) {
   }
 }
 
+type VersionCheck = () => Promise<{ version: WAVersion; isLatest: boolean; error?: unknown }>;
+
+/**
+ * WhatsApp closes the connection with 405 when the client's WhatsApp Web version is too old, and the one built into
+ * Baileys goes stale (seen 2026-12-01 with 7.0.0-rc14). So the current version is read from web.whatsapp.com, kept
+ * for 6 hours and shared by every connection. A failed check keeps the last good version (or Baileys' own) and is
+ * retried on the next connection. Nothing about the user is sent.
+ */
+export function createWhatsAppVersionCache(
+  check: VersionCheck = () => fetchLatestWaWebVersion({ signal: AbortSignal.timeout(5_000) }),
+  now: () => number = Date.now, maxAgeMs = 6 * 60 * 60_000,
+) {
+  let known: { version: WAVersion; at: number } | undefined;
+  return {
+    current: (): WAVersion | undefined => known?.version,
+    async refresh() {
+      if (known && now() - known.at < maxAgeMs) return;
+      try {
+        const result = await check();
+        if (result.isLatest) { known = { version: result.version, at: now() }; return; }
+        console.error('WhatsApp version check failed', { kind: kind(result.error) });
+      } catch (error) {
+        console.error('WhatsApp version check failed', { kind: kind(error) });
+      }
+    },
+  };
+}
+const whatsAppVersion = createWhatsAppVersionCache();
+
 export function baileysSessionFactory(): WhatsAppSessionFactory {
   return {
+    prepare: () => whatsAppVersion.refresh(),
     createAuth: () => createMemoryAuth(),
     makeSocket(auth, events) {
       const { state } = auth as MemoryAuth;
+      const version = whatsAppVersion.current();
       const sock = makeWASocket({
+        ...(version ? { version } : {}),
         auth: state,
         logger: silentLogger,
         browser: ['Contact Export Tool', 'Chrome', '1.0.0'],
